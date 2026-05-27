@@ -1,0 +1,1514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mnemosyne — Spaced Repetition</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,300&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0e0e10;
+    --bg2: #16161a;
+    --bg3: #1e1e24;
+    --bg4: #26262e;
+    --bg5: #2e2e38;
+    --border: rgba(255,255,255,0.07);
+    --border2: rgba(255,255,255,0.12);
+    --text: #e8e8f0;
+    --text2: #9898a8;
+    --text3: #5a5a6a;
+    --accent: #7c6af7;
+    --accent2: #9d8fff;
+    --accent-bg: rgba(124,106,247,0.12);
+    --accent-border: rgba(124,106,247,0.3);
+    --green: #4ade80;
+    --green-bg: rgba(74,222,128,0.1);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245,158,11,0.1);
+    --red: #f87171;
+    --red-bg: rgba(248,113,113,0.1);
+    --blue: #60a5fa;
+    --blue-bg: rgba(96,165,250,0.1);
+    --radius: 8px;
+    --radius-lg: 12px;
+    --radius-xl: 16px;
+    --sidebar: 240px;
+    --font: 'DM Sans', sans-serif;
+    --mono: 'DM Mono', monospace;
+  }
+  .light {
+    --bg: #f5f5f7;
+    --bg2: #ffffff;
+    --bg3: #f0f0f4;
+    --bg4: #e8e8ee;
+    --bg5: #e0e0e8;
+    --border: rgba(0,0,0,0.07);
+    --border2: rgba(0,0,0,0.12);
+    --text: #111118;
+    --text2: #5a5a70;
+    --text3: #9898a8;
+    --accent: #5c4ef0;
+    --accent2: #7c6af7;
+    --accent-bg: rgba(92,78,240,0.08);
+    --accent-border: rgba(92,78,240,0.25);
+    --green: #16a34a;
+    --green-bg: rgba(22,163,74,0.08);
+    --amber: #b45309;
+    --amber-bg: rgba(180,83,9,0.08);
+    --red: #dc2626;
+    --red-bg: rgba(220,38,38,0.08);
+    --blue: #2563eb;
+    --blue-bg: rgba(37,99,235,0.08);
+  }
+  html, body { height: 100%; font-family: var(--font); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
+  #root { height: 100%; }
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--bg5); border-radius: 2px; }
+  input, textarea, select { font-family: var(--font); }
+  button { font-family: var(--font); cursor: pointer; }
+  * { transition: background 0.15s, border-color 0.15s, color 0.15s; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+// ─── FSRS Algorithm ───────────────────────────────────────────────────────────
+const FSRS = {
+  w: [0.4072, 1.1829, 3.1262, 15.4722, 7.2102, 0.5316, 1.0651, 0.0589, 1.5330, 0.1544, 1.0070, 1.9395, 0.1100, 0.2900, 2.2700, 0.1000, 2.9898],
+  DECAY: -0.5, FACTOR: 19/81,
+  stability(d, s, r, grade) {
+    if (grade === 1) {
+      return this.w[11] * Math.pow(d, -this.w[12]) * (Math.pow(s + 1, this.w[13]) - 1) * Math.exp(this.w[14] * (1 - r));
+    }
+    const h = (grade === 2 ? this.w[15] : 1) * (grade === 4 ? this.w[16] : 1);
+    return s * (Math.exp(this.w[8]) * (11 - d) * Math.pow(s, -this.w[9]) * (Math.exp(this.w[10] * (1 - r)) - 1) * h + 1);
+  },
+  difficulty(d, grade) {
+    const delta = [-0.72, -0.36, 0, 0.72][grade - 1] || 0;
+    const d2 = d + delta * (10 - d);
+    return Math.min(10, Math.max(1, d2 - this.w[6] * (d2 - this.w[4])));
+  },
+  initialStability(grade) { return this.w[grade - 1] || 1; },
+  initialDifficulty(grade) { return this.w[4] - Math.exp(this.w[5] * (grade - 1)) + 1; },
+  retrievability(t, s) { return Math.pow(1 + this.FACTOR * t / s, this.DECAY); },
+  interval(s, r = 0.9) { return Math.round(s / this.FACTOR * (Math.pow(r, 1 / this.DECAY) - 1)); }
+};
+
+// ─── SM2 Algorithm ────────────────────────────────────────────────────────────
+const SM2 = {
+  nextInterval(interval, easiness, grade) {
+    if (grade < 3) return 1;
+    if (interval === 0) return 1;
+    if (interval === 1) return 6;
+    return Math.round(interval * easiness);
+  },
+  nextEasiness(easiness, grade) {
+    return Math.max(1.3, easiness + 0.1 - (5 - grade) * (0.08 + (5 - grade) * 0.02));
+  }
+};
+
+// ─── Storage ──────────────────────────────────────────────────────────────────
+const DB_KEY = 'mnemosyne_v1';
+const loadDB = () => {
+  try { return JSON.parse(localStorage.getItem(DB_KEY)) || null; } catch { return null; }
+};
+const saveDB = (data) => {
+  try { localStorage.setItem(DB_KEY, JSON.stringify(data)); } catch(e) { console.warn('Storage full', e); }
+};
+
+// ─── Initial Data ─────────────────────────────────────────────────────────────
+const makeId = () => Math.random().toString(36).slice(2, 10);
+const now = () => Date.now();
+const todayStart = () => { const d = new Date(); d.setHours(0,0,0,0); return d.getTime(); };
+
+const defaultDB = () => ({
+  decks: {
+    'root': { id: 'root', name: 'My Decks', parentId: null, color: null, archived: false, createdAt: now(), settings: {} },
+    'demo1': { id: 'demo1', name: 'Biology', parentId: 'root', color: '#4ade80', archived: false, createdAt: now(), settings: {} },
+    'demo2': { id: 'demo2', name: 'Cell Division', parentId: 'demo1', color: null, archived: false, createdAt: now(), settings: {} },
+    'demo3': { id: 'demo3', name: 'History', parentId: 'root', color: '#60a5fa', archived: false, createdAt: now(), settings: {} },
+  },
+  cards: {
+    'c1': { id: 'c1', deckId: 'demo2', front: 'What is **mitosis**?', back: 'The process of cell division that results in two genetically identical daughter cells, each having the same number of chromosomes as the parent cell.', type: 'basic', tags: ['biology', 'cell-division'], state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() },
+    'c2': { id: 'c2', deckId: 'demo2', front: 'Name the **4 phases** of mitosis in order.', back: 'Prophase → Metaphase → Anaphase → Telophase\n\n*(Remember: PMAT)*', type: 'basic', tags: ['biology', 'cell-division'], state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() },
+    'c3': { id: 'c3', deckId: 'demo2', front: 'What is **cytokinesis**?', back: 'The final step of cell division where the cytoplasm splits into two, producing two complete daughter cells.', type: 'basic', tags: ['biology'], state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() },
+    'c4': { id: 'c4', deckId: 'demo3', front: 'When did **World War I** begin?', back: '**28 July 1914**, following the assassination of Archduke Franz Ferdinand of Austria in Sarajevo on 28 June 1914.', type: 'basic', tags: ['history', 'ww1'], state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() },
+  },
+  settings: {
+    algorithm: 'fsrs',
+    theme: 'dark',
+    newCardsPerDay: 20,
+    reviewsPerDay: 200,
+    leechThreshold: 8,
+    leechAction: 'flag',
+    fontSize: 16,
+    fontFamily: 'dm-sans',
+    hotkeys: { again: '1', hard: '2', good: '3', easy: '4', flip: ' ' },
+  },
+  stats: {
+    streakDays: 0,
+    lastReviewDate: null,
+    reviewsByDay: {},
+    totalReviewed: 0,
+    totalTime: 0,
+  }
+});
+
+// ─── Markdown Renderer ────────────────────────────────────────────────────────
+const renderMd = (text = '') => {
+  if (!text) return '';
+  return text
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/`(.+?)`/g, '<code>$1</code>')
+    .replace(/^#{3}\s(.+)$/gm, '<h3>$1</h3>')
+    .replace(/^#{2}\s(.+)$/gm, '<h2>$1</h2>')
+    .replace(/^#{1}\s(.+)$/gm, '<h1>$1</h1>')
+    .replace(/^-\s(.+)$/gm, '<li>$1</li>')
+    .replace(/(<li>.*<\/li>\n?)+/g, m => `<ul>${m}</ul>`)
+    .replace(/\n\n/g, '</p><p>')
+    .replace(/\n/g, '<br/>')
+    .replace(/^(?!<[hul])(.+)$/gm, '$1');
+};
+
+// ─── Icons ────────────────────────────────────────────────────────────────────
+const Icon = ({ name, size = 16, style = {} }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={style}>
+    {name === 'home' && <><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></>}
+    {name === 'layers' && <><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></>}
+    {name === 'plus' && <><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></>}
+    {name === 'folder' && <><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></>}
+    {name === 'folder-open' && <><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/><polyline points="2 12 12 7 22 12"/></>}
+    {name === 'card' && <><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></>}
+    {name === 'chart' && <><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></>}
+    {name === 'settings' && <><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></>}
+    {name === 'chevron-right' && <polyline points="9 18 15 12 9 6"/>}
+    {name === 'chevron-down' && <polyline points="6 9 12 15 18 9"/>}
+    {name === 'chevron-left' && <polyline points="15 18 9 12 15 6"/>}
+    {name === 'x' && <><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></>}
+    {name === 'check' && <polyline points="20 6 9 17 4 12"/>}
+    {name === 'edit' && <><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></>}
+    {name === 'trash' && <><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/></>}
+    {name === 'archive' && <><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></>}
+    {name === 'import' && <><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></>}
+    {name === 'export' && <><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></>}
+    {name === 'sun' && <><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></>}
+    {name === 'moon' && <path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/>}
+    {name === 'tag' && <><path d="M20.59 13.41l-7.17 7.17a2 2 0 01-2.83 0L2 12V2h10l8.59 8.59a2 2 0 010 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></>}
+    {name === 'play' && <polygon points="5 3 19 12 5 21 5 3"/>}
+    {name === 'repeat' && <><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 014-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 01-4 4H3"/></>}
+    {name === 'zap' && <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>}
+    {name === 'search' && <><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></>}
+    {name === 'info' && <><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></>}
+    {name === 'flag' && <><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></>}
+    {name === 'copy' && <><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></>}
+    {name === 'move' && <><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></>}
+  </svg>
+);
+
+// ─── Button Component ─────────────────────────────────────────────────────────
+const Btn = ({ children, onClick, variant = 'ghost', size = 'md', disabled, style = {}, title }) => {
+  const base = {
+    display: 'inline-flex', alignItems: 'center', gap: 6, border: 'none', cursor: disabled ? 'not-allowed' : 'pointer',
+    borderRadius: 'var(--radius)', fontFamily: 'var(--font)', fontWeight: 500, transition: 'all 0.15s',
+    opacity: disabled ? 0.5 : 1,
+  };
+  const sizes = { sm: { padding: '4px 10px', fontSize: 12 }, md: { padding: '6px 14px', fontSize: 13 }, lg: { padding: '10px 20px', fontSize: 14 } };
+  const variants = {
+    ghost: { background: 'transparent', color: 'var(--text2)' },
+    solid: { background: 'var(--accent)', color: '#fff' },
+    danger: { background: 'var(--red-bg)', color: 'var(--red)' },
+    outline: { background: 'transparent', color: 'var(--text)', border: '1px solid var(--border2)' },
+    subtle: { background: 'var(--bg3)', color: 'var(--text)' },
+  };
+  return (
+    <button onClick={disabled ? undefined : onClick} style={{ ...base, ...sizes[size], ...variants[variant], ...style }} title={title}>
+      {children}
+    </button>
+  );
+};
+
+// ─── Modal ─────────────────────────────────────────────────────────────────────
+const Modal = ({ title, onClose, children, width = 480 }) => (
+  <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 20 }}>
+    <div style={{ background: 'var(--bg2)', border: '1px solid var(--border2)', borderRadius: 'var(--radius-xl)', width: '100%', maxWidth: width, maxHeight: '90vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px', borderBottom: '1px solid var(--border)' }}>
+        <span style={{ fontWeight: 600, fontSize: 15, color: 'var(--text)' }}>{title}</span>
+        <Btn onClick={onClose} size="sm"><Icon name="x" size={14} /></Btn>
+      </div>
+      <div style={{ overflowY: 'auto', flex: 1, padding: 20 }}>{children}</div>
+    </div>
+  </div>
+);
+
+// ─── Input Field ──────────────────────────────────────────────────────────────
+const Input = ({ label, value, onChange, type = 'text', placeholder, style = {} }) => (
+  <div style={{ marginBottom: 12, ...style }}>
+    {label && <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 4, fontWeight: 500 }}>{label}</label>}
+    <input
+      type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+      style={{ width: '100%', padding: '8px 12px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13, outline: 'none', fontFamily: 'var(--font)' }}
+    />
+  </div>
+);
+
+// ─── Textarea ──────────────────────────────────────────────────────────────────
+const Textarea = ({ label, value, onChange, placeholder, rows = 4, style = {} }) => (
+  <div style={{ marginBottom: 12, ...style }}>
+    {label && <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 4, fontWeight: 500 }}>{label}</label>}
+    <textarea
+      value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} rows={rows}
+      style={{ width: '100%', padding: '8px 12px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13, outline: 'none', resize: 'vertical', fontFamily: 'var(--font)', lineHeight: 1.6 }}
+    />
+  </div>
+);
+
+// ─── Badge ─────────────────────────────────────────────────────────────────────
+const Badge = ({ children, color = 'default' }) => {
+  const colors = {
+    default: { bg: 'var(--bg4)', color: 'var(--text2)' },
+    green: { bg: 'var(--green-bg)', color: 'var(--green)' },
+    amber: { bg: 'var(--amber-bg)', color: 'var(--amber)' },
+    red: { bg: 'var(--red-bg)', color: 'var(--red)' },
+    blue: { bg: 'var(--blue-bg)', color: 'var(--blue)' },
+    accent: { bg: 'var(--accent-bg)', color: 'var(--accent2)' },
+  };
+  return (
+    <span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: 100, fontSize: 11, fontWeight: 500, ...colors[color] }}>
+      {children}
+    </span>
+  );
+};
+
+// ─── Deck Color Picker ────────────────────────────────────────────────────────
+const DECK_COLORS = ['#7c6af7', '#4ade80', '#60a5fa', '#f59e0b', '#f87171', '#c084fc', '#34d399', '#fb923c', null];
+
+// ─── Card Count Helpers ───────────────────────────────────────────────────────
+const getCardStats = (deckId, cards, decks, includeSubdecks = true) => {
+  const allDeckIds = includeSubdecks ? getAllSubdeckIds(deckId, decks) : [deckId];
+  const deckCards = Object.values(cards).filter(c => allDeckIds.includes(c.deckId) && !c.archived);
+  const t = todayStart();
+  return {
+    total: deckCards.length,
+    new: deckCards.filter(c => c.state === 'new').length,
+    due: deckCards.filter(c => c.state !== 'new' && c.due <= t + 86400000).length,
+    learned: deckCards.filter(c => c.state === 'learned').length,
+  };
+};
+
+const getAllSubdeckIds = (deckId, decks) => {
+  const ids = [deckId];
+  Object.values(decks).forEach(d => { if (d.parentId === deckId) ids.push(...getAllSubdeckIds(d.id, decks)); });
+  return ids;
+};
+
+// ─── Deck Tree Item ───────────────────────────────────────────────────────────
+const DeckItem = ({ deck, decks, cards, depth, selectedDeckId, onSelect, onAdd, onEdit, onDelete, reviewDeck }) => {
+  const [expanded, setExpanded] = useState(depth < 2);
+  const [hovered, setHovered] = useState(false);
+  const children = Object.values(decks).filter(d => d.parentId === deck.id && !d.archived);
+  const stats = getCardStats(deck.id, cards, decks);
+  const isSelected = selectedDeckId === deck.id;
+
+  return (
+    <div>
+      <div
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onClick={() => onSelect(deck.id)}
+        style={{
+          display: 'flex', alignItems: 'center', gap: 4, padding: `5px 8px 5px ${12 + depth * 16}px`,
+          borderRadius: 'var(--radius)', cursor: 'pointer', marginBottom: 1,
+          background: isSelected ? 'var(--accent-bg)' : hovered ? 'var(--bg3)' : 'transparent',
+        }}
+      >
+        <div onClick={e => { e.stopPropagation(); setExpanded(x => !x); }} style={{ padding: 2, color: 'var(--text3)', flexShrink: 0 }}>
+          {children.length > 0 ? <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} /> : <div style={{ width: 16 }} />}
+        </div>
+        {deck.color && <div style={{ width: 8, height: 8, borderRadius: '50%', background: deck.color, flexShrink: 0 }} />}
+        <span style={{ flex: 1, fontSize: 13, color: isSelected ? 'var(--accent2)' : 'var(--text)', fontWeight: isSelected ? 500 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {deck.name}
+        </span>
+        {(stats.new > 0 || stats.due > 0) && (
+          <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
+            {stats.new > 0 && <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--blue)', background: 'var(--blue-bg)', padding: '1px 5px', borderRadius: 3 }}>{stats.new}</span>}
+            {stats.due > 0 && <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--green)', background: 'var(--green-bg)', padding: '1px 5px', borderRadius: 3 }}>{stats.due}</span>}
+          </div>
+        )}
+        {hovered && (
+          <div style={{ display: 'flex', gap: 2 }} onClick={e => e.stopPropagation()}>
+            <div onClick={() => onAdd(deck.id)} style={{ padding: 3, color: 'var(--text3)', borderRadius: 4, cursor: 'pointer' }} title="Add subdeck"><Icon name="plus" size={12} /></div>
+            <div onClick={() => onEdit(deck)} style={{ padding: 3, color: 'var(--text3)', borderRadius: 4, cursor: 'pointer' }} title="Edit deck"><Icon name="edit" size={12} /></div>
+          </div>
+        )}
+      </div>
+      {expanded && children.sort((a,b) => a.name.localeCompare(b.name)).map(child => (
+        <DeckItem key={child.id} deck={child} decks={decks} cards={cards} depth={depth + 1} selectedDeckId={selectedDeckId} onSelect={onSelect} onAdd={onAdd} onEdit={onEdit} onDelete={onDelete} reviewDeck={reviewDeck} />
+      ))}
+    </div>
+  );
+};
+
+// ─── Sidebar ──────────────────────────────────────────────────────────────────
+const Sidebar = ({ db, selectedDeckId, onSelect, onAdd, onEdit, onDelete, view, setView, reviewDeck }) => {
+  const rootDecks = Object.values(db.decks).filter(d => d.parentId === 'root' && !d.archived);
+  const totalDue = Object.values(db.cards).filter(c => !c.archived && c.state !== 'new' && c.due <= todayStart() + 86400000).length;
+  const totalNew = Object.values(db.cards).filter(c => !c.archived && c.state === 'new').length;
+
+  return (
+    <div style={{ width: 'var(--sidebar)', flexShrink: 0, background: 'var(--bg2)', borderRight: '1px solid var(--border)', display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' }}>
+      <div style={{ padding: '16px 12px 8px', borderBottom: '1px solid var(--border)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+          <div style={{ width: 28, height: 28, borderRadius: 8, background: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <Icon name="zap" size={14} style={{ color: '#fff' }} />
+          </div>
+          <span style={{ fontWeight: 700, fontSize: 15, letterSpacing: -0.3 }}>Mnemosyne</span>
+        </div>
+        <NavItem icon="home" label="Dashboard" active={view === 'dashboard'} onClick={() => setView('dashboard')} />
+        <NavItem icon="layers" label="All Cards" badge={totalNew + totalDue} active={view === 'review-all'} onClick={() => setView('review-all')} />
+        <NavItem icon="chart" label="Statistics" active={view === 'stats'} onClick={() => setView('stats')} />
+        <NavItem icon="settings" label="Settings" active={view === 'settings'} onClick={() => setView('settings')} />
+      </div>
+      <div style={{ flex: 1, overflowY: 'auto', padding: '8px 4px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 8px', marginBottom: 4 }}>
+          <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: 0.5 }}>Decks</span>
+          <Btn onClick={() => onAdd('root')} size="sm" title="New deck"><Icon name="plus" size={12} /></Btn>
+        </div>
+        {rootDecks.sort((a,b) => a.name.localeCompare(b.name)).map(deck => (
+          <DeckItem key={deck.id} deck={deck} decks={db.decks} cards={db.cards} depth={0} selectedDeckId={selectedDeckId} onSelect={id => { onSelect(id); setView('deck'); }} onAdd={onAdd} onEdit={onEdit} onDelete={onDelete} reviewDeck={reviewDeck} />
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const NavItem = ({ icon, label, active, onClick, badge }) => {
+  const [hov, setHov] = useState(false);
+  return (
+    <div onClick={onClick} onMouseEnter={() => setHov(true)} onMouseLeave={() => setHov(false)}
+      style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 'var(--radius)', cursor: 'pointer', marginBottom: 2, background: active ? 'var(--accent-bg)' : hov ? 'var(--bg3)' : 'transparent', color: active ? 'var(--accent2)' : 'var(--text2)' }}>
+      <Icon name={icon} size={15} />
+      <span style={{ fontSize: 13, flex: 1, fontWeight: active ? 500 : 400 }}>{label}</span>
+      {badge > 0 && <span style={{ fontSize: 10, fontWeight: 700, background: 'var(--accent-bg)', color: 'var(--accent2)', padding: '1px 6px', borderRadius: 10 }}>{badge}</span>}
+    </div>
+  );
+};
+
+// ─── Deck Modal ────────────────────────────────────────────────────────────────
+const DeckModal = ({ deck, parentId, decks, onSave, onClose }) => {
+  const [name, setName] = useState(deck?.name || '');
+  const [color, setColor] = useState(deck?.color || null);
+  const [parent, setParent] = useState(deck?.parentId || parentId || 'root');
+
+  const allDecks = Object.values(decks).filter(d => d.id !== deck?.id && d.id !== 'root');
+
+  return (
+    <Modal title={deck ? 'Edit Deck' : 'New Deck'} onClose={onClose} width={400}>
+      <Input label="Name" value={name} onChange={setName} placeholder="Deck name..." />
+      <div style={{ marginBottom: 12 }}>
+        <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 6, fontWeight: 500 }}>Parent Deck</label>
+        <select value={parent} onChange={e => setParent(e.target.value)} style={{ width: '100%', padding: '8px 12px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+          <option value="root">Root (top level)</option>
+          {allDecks.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </div>
+      <div style={{ marginBottom: 16 }}>
+        <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 6, fontWeight: 500 }}>Color</label>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {DECK_COLORS.map((c, i) => (
+            <div key={i} onClick={() => setColor(c)} style={{ width: 24, height: 24, borderRadius: '50%', background: c || 'var(--bg4)', border: color === c ? '2px solid var(--accent)' : '2px solid transparent', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              {!c && <Icon name="x" size={10} style={{ color: 'var(--text3)' }} />}
+            </div>
+          ))}
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Btn onClick={onClose} variant="outline">Cancel</Btn>
+        <Btn onClick={() => name.trim() && onSave({ name: name.trim(), color, parentId: parent })} variant="solid">
+          {deck ? 'Save Changes' : 'Create Deck'}
+        </Btn>
+      </div>
+    </Modal>
+  );
+};
+
+// ─── Card Editor Modal ────────────────────────────────────────────────────────
+const CardEditorModal = ({ card, deckId, decks, onSave, onClose }) => {
+  const [front, setFront] = useState(card?.front || '');
+  const [back, setBack] = useState(card?.back || '');
+  const [tags, setTags] = useState(card?.tags?.join(', ') || '');
+  const [type, setType] = useState(card?.type || 'basic');
+  const [reversed, setReversed] = useState(card?.reversed || false);
+  const [targetDeck, setTargetDeck] = useState(card?.deckId || deckId || '');
+  const [preview, setPreview] = useState(false);
+
+  const allDecks = Object.values(decks).filter(d => d.id !== 'root');
+
+  return (
+    <Modal title={card ? 'Edit Card' : 'New Card'} onClose={onClose} width={600}>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        {['basic', 'reversed'].map(t => (
+          <Btn key={t} onClick={() => setType(t)} variant={type === t ? 'solid' : 'outline'} size="sm">{t === 'basic' ? 'Basic' : 'Reversed'}</Btn>
+        ))}
+        <div style={{ flex: 1 }} />
+        <Btn onClick={() => setPreview(p => !p)} variant="outline" size="sm">{preview ? 'Edit' : 'Preview'}</Btn>
+      </div>
+      {preview ? (
+        <div>
+          <div style={{ padding: 16, background: 'var(--bg3)', borderRadius: 'var(--radius)', marginBottom: 12 }}>
+            <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 8, fontWeight: 600 }}>FRONT</div>
+            <div style={{ color: 'var(--text)', lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: renderMd(front) }} />
+          </div>
+          <div style={{ padding: 16, background: 'var(--bg3)', borderRadius: 'var(--radius)' }}>
+            <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 8, fontWeight: 600 }}>BACK</div>
+            <div style={{ color: 'var(--text)', lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: renderMd(back) }} />
+          </div>
+        </div>
+      ) : (
+        <>
+          <Textarea label="Front" value={front} onChange={setFront} placeholder="Question or prompt... (supports **markdown**)" rows={3} />
+          <Textarea label="Back" value={back} onChange={setBack} placeholder="Answer or explanation..." rows={4} />
+        </>
+      )}
+      <Input label="Tags (comma separated)" value={tags} onChange={setTags} placeholder="biology, cell-division..." />
+      <div style={{ marginBottom: 16 }}>
+        <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 4, fontWeight: 500 }}>Deck</label>
+        <select value={targetDeck} onChange={e => setTargetDeck(e.target.value)} style={{ width: '100%', padding: '8px 12px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+          {allDecks.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </div>
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Btn onClick={onClose} variant="outline">Cancel</Btn>
+        <Btn onClick={() => front.trim() && onSave({ front, back, tags: tags.split(',').map(t => t.trim()).filter(Boolean), type, reversed, deckId: targetDeck })} variant="solid">
+          {card ? 'Save' : 'Create Card'}
+        </Btn>
+      </div>
+    </Modal>
+  );
+};
+
+// ─── Import Modal ─────────────────────────────────────────────────────────────
+const ImportModal = ({ decks, onImport, onClose }) => {
+  const [format, setFormat] = useState('csv');
+  const [text, setText] = useState('');
+  const [deckId, setDeckId] = useState('');
+  const [delimiter, setDelimiter] = useState(',');
+  const [preview, setPreview] = useState([]);
+  const [error, setError] = useState('');
+
+  const allDecks = Object.values(decks).filter(d => d.id !== 'root');
+
+  const parsePreview = () => {
+    setError('');
+    try {
+      if (format === 'csv') {
+        const lines = text.trim().split('\n').filter(l => l.trim());
+        const cards = lines.map(line => {
+          const parts = line.split(delimiter);
+          return { front: parts[0]?.trim() || '', back: parts[1]?.trim() || '' };
+        }).filter(c => c.front);
+        setPreview(cards.slice(0, 5));
+        return cards;
+      }
+      if (format === 'markdown') {
+        const parts = text.split('---').map(p => p.trim()).filter(Boolean);
+        const cards = [];
+        for (let i = 0; i < parts.length - 1; i += 2) {
+          cards.push({ front: parts[i], back: parts[i+1] });
+        }
+        setPreview(cards.slice(0, 5));
+        return cards;
+      }
+      if (format === 'quizlet') {
+        const lines = text.trim().split('\n').filter(l => l.trim());
+        const cards = lines.map(line => {
+          const [front, ...rest] = line.split('\t');
+          return { front: front?.trim() || '', back: rest.join('\t').trim() };
+        }).filter(c => c.front && c.back);
+        setPreview(cards.slice(0, 5));
+        return cards;
+      }
+    } catch(e) { setError('Parse error: ' + e.message); }
+    return [];
+  };
+
+  const doImport = () => {
+    const cards = parsePreview();
+    if (!deckId) { setError('Please select a deck'); return; }
+    if (cards.length === 0) { setError('No cards found'); return; }
+    onImport(cards, deckId);
+  };
+
+  return (
+    <Modal title="Import Cards" onClose={onClose} width={560}>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+        {[['csv', 'CSV'], ['quizlet', 'Quizlet'], ['markdown', 'Markdown']].map(([v, l]) => (
+          <Btn key={v} onClick={() => setFormat(v)} variant={format === v ? 'solid' : 'outline'} size="sm">{l}</Btn>
+        ))}
+      </div>
+      {format === 'csv' && (
+        <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <label style={{ fontSize: 12, color: 'var(--text2)', fontWeight: 500 }}>Delimiter:</label>
+          {[',', '\t', ';', '|'].map(d => (
+            <Btn key={d} onClick={() => setDelimiter(d)} variant={delimiter === d ? 'solid' : 'outline'} size="sm">{d === '\t' ? 'Tab' : d}</Btn>
+          ))}
+        </div>
+      )}
+      <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text3)' }}>
+        {format === 'csv' && 'Paste CSV: one card per line, front' + delimiter + 'back'}
+        {format === 'quizlet' && 'Export from Quizlet as .txt then paste here (tab-separated)'}
+        {format === 'markdown' && 'Front side --- Back side --- (separate cards with blank lines)'}
+      </div>
+      <Textarea value={text} onChange={setText} placeholder="Paste your content here..." rows={6} />
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        <div style={{ flex: 1 }}>
+          <label style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginBottom: 4, fontWeight: 500 }}>Target Deck</label>
+          <select value={deckId} onChange={e => setDeckId(e.target.value)} style={{ width: '100%', padding: '8px 12px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+            <option value="">Select deck...</option>
+            {allDecks.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+          <Btn onClick={() => parsePreview()} variant="outline">Preview</Btn>
+        </div>
+      </div>
+      {preview.length > 0 && (
+        <div style={{ marginBottom: 12, padding: 12, background: 'var(--bg3)', borderRadius: 'var(--radius)' }}>
+          <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 8, fontWeight: 600 }}>PREVIEW ({preview.length} shown)</div>
+          {preview.map((c, i) => (
+            <div key={i} style={{ marginBottom: 6, fontSize: 12 }}>
+              <span style={{ color: 'var(--text2)' }}>{c.front.slice(0, 40)}</span>
+              <span style={{ color: 'var(--text3)', margin: '0 6px' }}>→</span>
+              <span style={{ color: 'var(--text3)' }}>{c.back.slice(0, 40)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {error && <div style={{ color: 'var(--red)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Btn onClick={onClose} variant="outline">Cancel</Btn>
+        <Btn onClick={doImport} variant="solid"><Icon name="import" size={14} />Import Cards</Btn>
+      </div>
+    </Modal>
+  );
+};
+
+// ─── Review Screen ────────────────────────────────────────────────────────────
+const ReviewScreen = ({ db, deckId, onDone, updateCard, settings }) => {
+  const allDeckIds = deckId ? getAllSubdeckIds(deckId, db.decks) : Object.keys(db.decks);
+  const queue = useMemo(() => {
+    const t = todayStart() + 86400000;
+    return Object.values(db.cards).filter(c =>
+      !c.archived && allDeckIds.includes(c.deckId) &&
+      (c.state === 'new' || (c.state !== 'new' && c.due <= t))
+    ).sort((a, b) => {
+      if (a.state === 'new' && b.state !== 'new') return 1;
+      if (a.state !== 'new' && b.state === 'new') return -1;
+      return a.due - b.due;
+    });
+  }, []);
+
+  const [idx, setIdx] = useState(0);
+  const [flipped, setFlipped] = useState(false);
+  const [done, setDone] = useState(false);
+  const [startTime] = useState(now());
+  const [cardStart, setCardStart] = useState(now());
+  const [results, setResults] = useState({ again: 0, hard: 0, good: 0, easy: 0 });
+  const [editing, setEditing] = useState(false);
+  const [editCard, setEditCard] = useState(null);
+
+  const card = queue[idx];
+  const progress = queue.length ? Math.round((idx / queue.length) * 100) : 0;
+
+  useEffect(() => {
+    const handler = e => {
+      if (editing) return;
+      if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setFlipped(true); }
+      if (flipped) {
+        if (e.key === '1') grade(1);
+        if (e.key === '2') grade(2);
+        if (e.key === '3') grade(3);
+        if (e.key === '4') grade(4);
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [flipped, idx, editing]);
+
+  const grade = (g) => {
+    if (!card) return;
+    const elapsed = now() - cardStart;
+    const algo = settings.algorithm;
+    let updated = { ...card, reviewHistory: [...(card.reviewHistory || []), { grade: g, time: now(), elapsed }] };
+
+    if (algo === 'fsrs') {
+      if (card.state === 'new') {
+        updated.stability = FSRS.initialStability(g);
+        updated.difficulty = FSRS.initialDifficulty(g);
+      } else {
+        const r = FSRS.retrievability(Math.max(0, (now() - card.due) / 86400000 + card.interval), card.stability || 1);
+        updated.stability = FSRS.stability(card.difficulty || 5, card.stability || 1, r, g);
+        updated.difficulty = FSRS.difficulty(card.difficulty || 5, g);
+      }
+      if (g === 1) {
+        updated.interval = 1;
+        updated.state = 'relearn';
+        updated.lapses = (card.lapses || 0) + 1;
+      } else {
+        updated.interval = FSRS.interval(updated.stability);
+        updated.state = 'learned';
+      }
+    } else {
+      if (card.state === 'new') {
+        updated.interval = g >= 3 ? 1 : 0;
+        updated.easiness = 2.5;
+        updated.state = g >= 3 ? 'learned' : 'relearn';
+      } else {
+        if (g < 3) {
+          updated.interval = 1;
+          updated.state = 'relearn';
+          updated.lapses = (card.lapses || 0) + 1;
+        } else {
+          updated.interval = SM2.nextInterval(card.interval || 1, card.easiness || 2.5, g);
+          updated.easiness = SM2.nextEasiness(card.easiness || 2.5, g);
+          updated.state = 'learned';
+        }
+      }
+    }
+    updated.reps = (card.reps || 0) + 1;
+    updated.due = now() + updated.interval * 86400000;
+
+    if ((updated.lapses || 0) >= (settings.leechThreshold || 8) && settings.leechAction === 'flag') {
+      updated.leech = true;
+    }
+
+    const gradeKey = ['again', 'hard', 'good', 'easy'][g - 1];
+    setResults(r => ({ ...r, [gradeKey]: r[gradeKey] + 1 }));
+    updateCard(updated);
+
+    if (idx + 1 >= queue.length) setDone(true);
+    else { setIdx(i => i + 1); setFlipped(false); setCardStart(now()); }
+  };
+
+  const getIntervalPreview = (g) => {
+    const algo = settings.algorithm;
+    if (algo === 'fsrs') {
+      if (card.state === 'new') {
+        const s = FSRS.initialStability(g);
+        const d = FSRS.initialDifficulty(g);
+        const i = g === 1 ? 1 : FSRS.interval(s);
+        return formatInterval(i);
+      }
+      const r = FSRS.retrievability(Math.max(0, (now() - (card.due || now())) / 86400000 + (card.interval || 0)), card.stability || 1);
+      const s = FSRS.stability(card.difficulty || 5, card.stability || 1, r, g);
+      const i = g === 1 ? 1 : FSRS.interval(s);
+      return formatInterval(i);
+    } else {
+      if (card.state === 'new') return g >= 3 ? '1d' : '<1d';
+      if (g < 3) return '1d';
+      return formatInterval(SM2.nextInterval(card.interval || 1, card.easiness || 2.5, g));
+    }
+  };
+
+  const formatInterval = (days) => {
+    if (days < 1) return '<1d';
+    if (days < 7) return days + 'd';
+    if (days < 30) return Math.round(days / 7) + 'w';
+    if (days < 365) return Math.round(days / 30) + 'mo';
+    return Math.round(days / 365) + 'y';
+  };
+
+  if (done || queue.length === 0) {
+    const elapsed = Math.round((now() - startTime) / 60000);
+    const total = results.again + results.hard + results.good + results.easy;
+    const retention = total > 0 ? Math.round(((results.good + results.easy) / total) * 100) : 0;
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: 24, padding: 40 }}>
+        <div style={{ fontSize: 48 }}>🎉</div>
+        <div style={{ textAlign: 'center' }}>
+          <div style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>{queue.length === 0 ? 'Nothing to review!' : 'Session Complete'}</div>
+          <div style={{ color: 'var(--text2)', fontSize: 14 }}>{queue.length === 0 ? 'All caught up — come back tomorrow.' : `${total} cards reviewed in ${elapsed} min`}</div>
+        </div>
+        {total > 0 && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, width: '100%', maxWidth: 400 }}>
+            {[['Again', results.again, 'red'], ['Hard', results.hard, 'amber'], ['Good', results.good, 'green'], ['Easy', results.easy, 'blue']].map(([l, v, c]) => (
+              <div key={l} style={{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', padding: '12px 8px', textAlign: 'center' }}>
+                <div style={{ fontSize: 20, fontWeight: 700, color: `var(--${c})` }}>{v}</div>
+                <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2 }}>{l}</div>
+              </div>
+            ))}
+          </div>
+        )}
+        {total > 0 && <div style={{ fontSize: 14, color: 'var(--text2)' }}>Retention rate: <strong style={{ color: 'var(--text)' }}>{retention}%</strong></div>}
+        <Btn onClick={onDone} variant="solid" size="lg">Done</Btn>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', padding: '20px 40px' }}>
+      {/* Progress bar */}
+      <div style={{ marginBottom: 20 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Badge color="blue">{queue.filter(c => c.state === 'new').length} new</Badge>
+            <Badge color="green">{queue.filter(c => c.state !== 'new').length} due</Badge>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: 'var(--text3)' }}>{idx}/{queue.length}</span>
+            <Btn onClick={onDone} size="sm" variant="ghost"><Icon name="x" size={14} /></Btn>
+          </div>
+        </div>
+        <div style={{ height: 3, background: 'var(--bg4)', borderRadius: 2, overflow: 'hidden' }}>
+          <div style={{ height: '100%', width: `${progress}%`, background: 'var(--accent)', transition: 'width 0.3s', borderRadius: 2 }} />
+        </div>
+      </div>
+
+      {/* Card */}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 24, maxWidth: 700, margin: '0 auto', width: '100%' }}>
+        {card.leech && <Badge color="red"><Icon name="flag" size={10} /> Leech</Badge>}
+        <div style={{ width: '100%', background: 'var(--bg2)', border: '1px solid var(--border2)', borderRadius: 'var(--radius-xl)', padding: '36px 40px', minHeight: 160, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center' }}>
+          <div style={{ fontSize: 'var(--fs, 18px)', lineHeight: 1.7, color: 'var(--text)' }} dangerouslySetInnerHTML={{ __html: renderMd(card.front) }} />
+          {card.tags?.length > 0 && (
+            <div style={{ display: 'flex', gap: 4, marginTop: 16, flexWrap: 'wrap', justifyContent: 'center' }}>
+              {card.tags.map(t => <Badge key={t}>{t}</Badge>)}
+            </div>
+          )}
+        </div>
+
+        {flipped ? (
+          <>
+            <div style={{ width: '100%', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)', padding: '28px 40px', textAlign: 'center' }}>
+              <div style={{ fontSize: 12, color: 'var(--text3)', marginBottom: 12, fontWeight: 600 }}>ANSWER</div>
+              <div style={{ fontSize: 'var(--fs, 16px)', lineHeight: 1.7, color: 'var(--text)' }} dangerouslySetInnerHTML={{ __html: renderMd(card.back) }} />
+            </div>
+            <div style={{ display: 'flex', gap: 10, width: '100%', maxWidth: 480 }}>
+              {[['1', 'Again', 'red'], ['2', 'Hard', 'amber'], ['3', 'Good', 'green'], ['4', 'Easy', 'blue']].map(([key, label, color], i) => (
+                <button key={key} onClick={() => grade(i + 1)} style={{
+                  flex: 1, padding: '12px 0', borderRadius: 'var(--radius-lg)', border: `1px solid var(--${color}-bg)`,
+                  background: 'var(--bg2)', color: `var(--${color})`, fontFamily: 'var(--font)', cursor: 'pointer',
+                  display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, fontWeight: 500, fontSize: 14,
+                  transition: 'all 0.1s',
+                }}>
+                  <span>{label}</span>
+                  <span style={{ fontSize: 10, color: 'var(--text3)', fontWeight: 400 }}>{getIntervalPreview(i + 1)}</span>
+                  <span style={{ fontSize: 10, color: 'var(--text3)', fontWeight: 400 }}>[{key}]</span>
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <button onClick={() => setFlipped(true)} style={{
+            padding: '12px 32px', background: 'var(--accent)', color: '#fff', border: 'none', borderRadius: 'var(--radius-lg)',
+            fontFamily: 'var(--font)', fontSize: 14, fontWeight: 600, cursor: 'pointer', letterSpacing: 0.3,
+          }}>
+            Show Answer <span style={{ opacity: 0.7, fontSize: 12 }}>[Space]</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ─── Deck View ────────────────────────────────────────────────────────────────
+const DeckView = ({ db, deckId, onReview, onNewCard, onEditCard, onDeleteCard, onMoveCard, onNewDeck, onEditDeck, onDeleteDeck }) => {
+  const deck = db.decks[deckId];
+  const [search, setSearch] = useState('');
+  const [filterTag, setFilterTag] = useState('');
+  const [filterState, setFilterState] = useState('all');
+  const [sortBy, setSortBy] = useState('created');
+  const [showImport, setShowImport] = useState(false);
+  const [selectedCards, setSelectedCards] = useState(new Set());
+
+  if (!deck) return <div style={{ padding: 40, color: 'var(--text2)' }}>Select a deck</div>;
+
+  const allDeckIds = getAllSubdeckIds(deckId, db.decks);
+  let cards = Object.values(db.cards).filter(c => allDeckIds.includes(c.deckId));
+
+  const allTags = [...new Set(cards.flatMap(c => c.tags || []))];
+
+  if (search) cards = cards.filter(c => c.front.toLowerCase().includes(search.toLowerCase()) || c.back.toLowerCase().includes(search.toLowerCase()));
+  if (filterTag) cards = cards.filter(c => c.tags?.includes(filterTag));
+  if (filterState !== 'all') {
+    if (filterState === 'archived') cards = cards.filter(c => c.archived);
+    else if (filterState === 'leech') cards = cards.filter(c => c.leech);
+    else cards = cards.filter(c => !c.archived && c.state === filterState);
+  } else {
+    cards = cards.filter(c => !c.archived);
+  }
+
+  cards = [...cards].sort((a, b) => {
+    if (sortBy === 'created') return b.createdAt - a.createdAt;
+    if (sortBy === 'due') return (a.due || 0) - (b.due || 0);
+    if (sortBy === 'difficulty') return (b.difficulty || 0) - (a.difficulty || 0);
+    return 0;
+  });
+
+  const stats = getCardStats(deckId, db.cards, db.decks);
+  const subdecks = Object.values(db.decks).filter(d => d.parentId === deckId && !d.archived);
+
+  const toggleSelect = (id) => setSelectedCards(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+
+  return (
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {/* Header */}
+      <div style={{ padding: '20px 24px 0', borderBottom: '1px solid var(--border)', background: 'var(--bg2)' }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1 }}>
+            {deck.color && <div style={{ width: 12, height: 12, borderRadius: '50%', background: deck.color, flexShrink: 0 }} />}
+            <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: -0.5 }}>{deck.name}</h1>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Btn onClick={() => setShowImport(true)} variant="outline" size="sm"><Icon name="import" size={13} />Import</Btn>
+            <Btn onClick={() => onNewCard(deckId)} variant="outline" size="sm"><Icon name="plus" size={13} />New Card</Btn>
+            <Btn onClick={() => onReview(deckId)} variant="solid" size="sm"><Icon name="play" size={13} />Study</Btn>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 20, marginBottom: 16 }}>
+          {[['Total', stats.total, 'default'], ['New', stats.new, 'blue'], ['Due', stats.due, 'green'], ['Learned', stats.learned, 'accent']].map(([l, v, c]) => (
+            <div key={l}>
+              <div style={{ fontSize: 18, fontWeight: 700, color: c === 'default' ? 'var(--text)' : `var(--${c === 'accent' ? 'accent' : c})` }}>{v}</div>
+              <div style={{ fontSize: 11, color: 'var(--text3)' }}>{l}</div>
+            </div>
+          ))}
+        </div>
+        {/* Filters */}
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12, flexWrap: 'wrap' }}>
+          <div style={{ position: 'relative', flex: 1, minWidth: 160 }}>
+            <Icon name="search" size={13} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--text3)' }} />
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search cards..." style={{ paddingLeft: 28, padding: '7px 10px 7px 28px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13, width: '100%', fontFamily: 'var(--font)' }} />
+          </div>
+          <select value={filterState} onChange={e => setFilterState(e.target.value)} style={{ padding: '7px 10px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+            <option value="all">All states</option>
+            <option value="new">New</option>
+            <option value="learned">Learned</option>
+            <option value="relearn">Relearning</option>
+            <option value="leech">Leech</option>
+            <option value="archived">Archived</option>
+          </select>
+          <select value={filterTag} onChange={e => setFilterTag(e.target.value)} style={{ padding: '7px 10px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+            <option value="">All tags</option>
+            {allTags.map(t => <option key={t} value={t}>{t}</option>)}
+          </select>
+          <select value={sortBy} onChange={e => setSortBy(e.target.value)} style={{ padding: '7px 10px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+            <option value="created">Newest first</option>
+            <option value="due">Due date</option>
+            <option value="difficulty">Difficulty</option>
+          </select>
+        </div>
+      </div>
+
+      <div style={{ flex: 1, overflowY: 'auto', padding: '12px 24px' }}>
+        {/* Subdecks */}
+        {subdecks.length > 0 && (
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ fontSize: 11, color: 'var(--text3)', fontWeight: 600, marginBottom: 8, textTransform: 'uppercase', letterSpacing: 0.5 }}>Subdecks</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 8 }}>
+              {subdecks.map(sub => {
+                const ss = getCardStats(sub.id, db.cards, db.decks);
+                return (
+                  <div key={sub.id} onClick={() => onEditDeck(sub)} style={{ padding: '10px 14px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', cursor: 'pointer' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                      {sub.color && <div style={{ width: 8, height: 8, borderRadius: '50%', background: sub.color }} />}
+                      <span style={{ fontSize: 13, fontWeight: 500 }}>{sub.name}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {ss.new > 0 && <Badge color="blue">{ss.new} new</Badge>}
+                      {ss.due > 0 && <Badge color="green">{ss.due} due</Badge>}
+                      {ss.new === 0 && ss.due === 0 && <Badge>{ss.total} cards</Badge>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Cards */}
+        {cards.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '60px 0', color: 'var(--text3)' }}>
+            <Icon name="card" size={40} style={{ marginBottom: 12, opacity: 0.3 }} />
+            <div style={{ fontSize: 15 }}>No cards yet</div>
+            <div style={{ fontSize: 13, marginTop: 4 }}>Create your first card or import from CSV</div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {cards.map(card => (
+              <CardRow key={card.id} card={card} onEdit={() => onEditCard(card)} onDelete={() => onDeleteCard(card.id)} onMove={() => onMoveCard(card)} selected={selectedCards.has(card.id)} onSelect={() => toggleSelect(card.id)} />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {showImport && <ImportModal decks={db.decks} onImport={(cards, did) => { /* handled by parent */ setShowImport(false); }} onClose={() => setShowImport(false)} />}
+    </div>
+  );
+};
+
+const CardRow = ({ card, onEdit, onDelete, selected, onSelect }) => {
+  const [hov, setHov] = useState(false);
+  const stateColor = { new: 'blue', learned: 'green', relearn: 'amber' }[card.state] || 'default';
+  const dueDate = card.due ? new Date(card.due).toLocaleDateString() : '';
+
+  return (
+    <div onMouseEnter={() => setHov(true)} onMouseLeave={() => setHov(false)}
+      style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: hov ? 'var(--bg3)' : 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', cursor: 'default' }}>
+      <input type="checkbox" checked={selected} onChange={onSelect} style={{ flexShrink: 0 }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} dangerouslySetInnerHTML={{ __html: renderMd(card.front).replace(/<[^>]+>/g, '') }} />
+        <div style={{ fontSize: 11, color: 'var(--text3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 2 }} dangerouslySetInnerHTML={{ __html: renderMd(card.back).replace(/<[^>]+>/g, '') }} />
+      </div>
+      {card.leech && <Badge color="red">leech</Badge>}
+      {card.tags?.slice(0,2).map(t => <Badge key={t}>{t}</Badge>)}
+      <Badge color={stateColor}>{card.state || 'new'}</Badge>
+      <span style={{ fontSize: 11, color: 'var(--text3)', minWidth: 60, textAlign: 'right' }}>{dueDate}</span>
+      {hov && (
+        <div style={{ display: 'flex', gap: 4 }}>
+          <Btn onClick={onEdit} size="sm" title="Edit"><Icon name="edit" size={13} /></Btn>
+          <Btn onClick={onDelete} size="sm" variant="danger" title="Delete"><Icon name="trash" size={13} /></Btn>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ─── Dashboard ────────────────────────────────────────────────────────────────
+const Dashboard = ({ db, onReview }) => {
+  const totalCards = Object.values(db.cards).filter(c => !c.archived).length;
+  const totalDue = Object.values(db.cards).filter(c => !c.archived && c.state !== 'new' && c.due <= todayStart() + 86400000).length;
+  const totalNew = Object.values(db.cards).filter(c => !c.archived && c.state === 'new').length;
+  const totalLearned = Object.values(db.cards).filter(c => !c.archived && c.state === 'learned').length;
+  const streak = db.stats?.streakDays || 0;
+
+  // Forecast next 14 days
+  const forecast = useMemo(() => {
+    const days = [];
+    for (let i = 0; i < 14; i++) {
+      const start = todayStart() + i * 86400000;
+      const end = start + 86400000;
+      const count = Object.values(db.cards).filter(c => !c.archived && c.state !== 'new' && c.due >= start && c.due < end).length;
+      days.push({ day: i, count, label: i === 0 ? 'Today' : new Date(start).toLocaleDateString('en', { weekday: 'short', month: 'numeric', day: 'numeric' }) });
+    }
+    return days;
+  }, [db.cards]);
+
+  const maxForecast = Math.max(1, ...forecast.map(d => d.count));
+
+  // Review heatmap (last 30 days)
+  const heatmap = useMemo(() => {
+    const days = [];
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(todayStart() - i * 86400000);
+      const key = d.toISOString().slice(0, 10);
+      days.push({ key, count: db.stats?.reviewsByDay?.[key] || 0 });
+    }
+    return days;
+  }, [db.stats]);
+  const maxHeat = Math.max(1, ...heatmap.map(d => d.count));
+
+  const canReview = totalDue > 0 || totalNew > 0;
+
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', padding: '28px 32px' }}>
+      <div style={{ maxWidth: 900, margin: '0 auto' }}>
+        <div style={{ marginBottom: 28 }}>
+          <h1 style={{ fontSize: 26, fontWeight: 700, letterSpacing: -0.5, marginBottom: 4 }}>Good {new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'} 👋</h1>
+          <p style={{ color: 'var(--text2)', fontSize: 14 }}>{new Date().toLocaleDateString('en', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>
+        </div>
+
+        {/* Stats row */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 24 }}>
+          {[
+            { label: 'Due Today', value: totalDue, color: 'var(--green)', bg: 'var(--green-bg)' },
+            { label: 'New Cards', value: totalNew, color: 'var(--blue)', bg: 'var(--blue-bg)' },
+            { label: 'Total Learned', value: totalLearned, color: 'var(--accent)', bg: 'var(--accent-bg)' },
+            { label: 'Day Streak', value: streak + ' 🔥', color: 'var(--amber)', bg: 'var(--amber-bg)' },
+          ].map(({ label, value, color, bg }) => (
+            <div key={label} style={{ padding: '16px', background: bg, borderRadius: 'var(--radius-lg)', border: `1px solid ${bg}` }}>
+              <div style={{ fontSize: 24, fontWeight: 700, color }}>{value}</div>
+              <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 2 }}>{label}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Study button */}
+        {canReview && (
+          <div style={{ marginBottom: 24, padding: 20, background: 'var(--accent-bg)', border: '1px solid var(--accent-border)', borderRadius: 'var(--radius-xl)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 2 }}>Ready to study?</div>
+              <div style={{ fontSize: 13, color: 'var(--text2)' }}>{totalDue} cards due · {totalNew} new cards waiting</div>
+            </div>
+            <Btn onClick={() => onReview(null)} variant="solid" size="lg"><Icon name="play" size={16} />Start Session</Btn>
+          </div>
+        )}
+
+        {/* Heatmap */}
+        <div style={{ marginBottom: 24, padding: '20px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)' }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 14, color: 'var(--text2)' }}>Review activity (last 30 days)</div>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {heatmap.map(({ key, count }) => {
+              const intensity = count === 0 ? 0 : Math.max(0.15, count / maxHeat);
+              return (
+                <div key={key} title={`${key}: ${count} reviews`} style={{ width: 18, height: 18, borderRadius: 3, background: count === 0 ? 'var(--bg4)' : `rgba(124,106,247,${intensity})`, cursor: 'default' }} />
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Forecast */}
+        <div style={{ padding: '20px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)', marginBottom: 24 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 14, color: 'var(--text2)' }}>Due forecast (next 14 days)</div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end', height: 80 }}>
+            {forecast.map(({ day, count, label }) => (
+              <div key={day} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }} title={`${label}: ${count} due`}>
+                <div style={{ fontSize: 9, color: 'var(--text3)', fontWeight: count > 0 ? 600 : 400 }}>{count || ''}</div>
+                <div style={{ width: '100%', borderRadius: 3, background: day === 0 ? 'var(--accent)' : 'var(--bg4)', minHeight: 4, height: `${Math.max(4, (count / maxForecast) * 60)}px`, transition: 'height 0.3s' }} />
+                <div style={{ fontSize: 9, color: 'var(--text3)', writingMode: 'vertical-rl', textOrientation: 'mixed', whiteSpace: 'nowrap' }}>{day === 0 ? 'Today' : new Date(todayStart() + day * 86400000).toLocaleDateString('en', { weekday: 'short' })}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Decks overview */}
+        <div style={{ padding: '20px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)' }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 14, color: 'var(--text2)' }}>Your decks</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {Object.values(db.decks).filter(d => d.parentId === 'root' && !d.archived).map(deck => {
+              const s = getCardStats(deck.id, db.cards, db.decks);
+              const pct = s.total > 0 ? Math.round((s.learned / s.total) * 100) : 0;
+              return (
+                <div key={deck.id} style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  {deck.color ? <div style={{ width: 8, height: 8, borderRadius: '50%', background: deck.color, flexShrink: 0 }} /> : <div style={{ width: 8 }} />}
+                  <span style={{ fontSize: 13, minWidth: 120 }}>{deck.name}</span>
+                  <div style={{ flex: 1, height: 6, background: 'var(--bg4)', borderRadius: 3, overflow: 'hidden' }}>
+                    <div style={{ height: '100%', width: `${pct}%`, background: 'var(--accent)', borderRadius: 3 }} />
+                  </div>
+                  <span style={{ fontSize: 11, color: 'var(--text3)', minWidth: 40, textAlign: 'right' }}>{pct}%</span>
+                  <span style={{ fontSize: 11, color: 'var(--text3)', minWidth: 50, textAlign: 'right' }}>{s.total} cards</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ─── Stats View ───────────────────────────────────────────────────────────────
+const StatsView = ({ db }) => {
+  const cards = Object.values(db.cards).filter(c => !c.archived);
+  const learned = cards.filter(c => c.state === 'learned');
+  const totalReviews = cards.reduce((sum, c) => sum + (c.reviewHistory?.length || 0), 0);
+  const avgInterval = learned.length > 0 ? Math.round(learned.reduce((s, c) => s + (c.interval || 0), 0) / learned.length) : 0;
+  const totalTime = Math.round((db.stats?.totalTime || 0) / 60000);
+
+  // Interval distribution
+  const intervals = [1, 3, 7, 14, 30, 60, 90, 180, 365];
+  const intervalDist = intervals.map((max, i) => {
+    const min = i === 0 ? 0 : intervals[i-1];
+    const count = learned.filter(c => c.interval >= min && c.interval < max).length;
+    return { label: max < 7 ? `${max}d` : max < 30 ? `${Math.round(max/7)}w` : max < 365 ? `${Math.round(max/30)}mo` : `${max/365}y`, count };
+  });
+  const maxDist = Math.max(1, ...intervalDist.map(d => d.count));
+
+  // Retention by deck
+  const deckRetention = Object.values(db.decks).filter(d => d.id !== 'root' && !d.archived).map(deck => {
+    const deckCards = cards.filter(c => c.deckId === deck.id && c.reviewHistory?.length > 0);
+    const totalR = deckCards.reduce((sum, c) => sum + c.reviewHistory.length, 0);
+    const goodR = deckCards.reduce((sum, c) => sum + c.reviewHistory.filter(r => r.grade >= 3).length, 0);
+    return { deck, retention: totalR > 0 ? Math.round((goodR / totalR) * 100) : 0, reviews: totalR };
+  }).filter(d => d.reviews > 0);
+
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', padding: '28px 32px' }}>
+      <div style={{ maxWidth: 900, margin: '0 auto' }}>
+        <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: -0.5, marginBottom: 24 }}>Statistics</h1>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 24 }}>
+          {[
+            { label: 'Total Reviews', value: totalReviews },
+            { label: 'Cards Learned', value: learned.length },
+            { label: 'Avg Interval', value: avgInterval + 'd' },
+            { label: 'Study Time', value: totalTime + 'm' },
+          ].map(({ label, value }) => (
+            <div key={label} style={{ padding: 16, background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', textAlign: 'center' }}>
+              <div style={{ fontSize: 24, fontWeight: 700 }}>{value}</div>
+              <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2 }}>{label}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Interval Distribution */}
+        <div style={{ padding: 20, background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)', marginBottom: 24 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 16, color: 'var(--text2)' }}>Interval distribution</div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', height: 100 }}>
+            {intervalDist.map(({ label, count }) => (
+              <div key={label} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+                <div style={{ fontSize: 10, color: 'var(--text3)' }}>{count || ''}</div>
+                <div style={{ width: '100%', borderRadius: 3, background: 'var(--accent)', minHeight: 4, height: `${Math.max(4, (count / maxDist) * 80)}px` }} />
+                <div style={{ fontSize: 10, color: 'var(--text3)' }}>{label}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Difficulty heatmap (card difficulty distribution) */}
+        <div style={{ padding: 20, background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)', marginBottom: 24 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 14, color: 'var(--text2)' }}>Card difficulty distribution</div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end', height: 80 }}>
+            {Array.from({ length: 10 }, (_, i) => {
+              const count = cards.filter(c => Math.round(c.difficulty || 5) === i + 1).length;
+              const maxC = Math.max(1, ...Array.from({ length: 10 }, (_, j) => cards.filter(c => Math.round(c.difficulty || 5) === j + 1).length));
+              const hue = 140 - (i / 9) * 120;
+              return (
+                <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+                  <div style={{ fontSize: 9, color: 'var(--text3)' }}>{count || ''}</div>
+                  <div style={{ width: '100%', borderRadius: 3, background: `hsl(${hue}, 60%, 50%)`, minHeight: 4, height: `${Math.max(4, (count / maxC) * 60)}px` }} />
+                  <div style={{ fontSize: 9, color: 'var(--text3)' }}>{i + 1}</div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 10, color: 'var(--text3)' }}>
+            <span>Easy</span><span>Hard</span>
+          </div>
+        </div>
+
+        {/* Deck retention */}
+        {deckRetention.length > 0 && (
+          <div style={{ padding: 20, background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xl)' }}>
+            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 14, color: 'var(--text2)' }}>Retention by deck</div>
+            {deckRetention.map(({ deck, retention, reviews }) => (
+              <div key={deck.id} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
+                {deck.color && <div style={{ width: 8, height: 8, borderRadius: '50%', background: deck.color }} />}
+                <span style={{ fontSize: 13, minWidth: 120 }}>{deck.name}</span>
+                <div style={{ flex: 1, height: 8, background: 'var(--bg4)', borderRadius: 4, overflow: 'hidden' }}>
+                  <div style={{ height: '100%', width: `${retention}%`, background: retention >= 80 ? 'var(--green)' : retention >= 60 ? 'var(--amber)' : 'var(--red)', borderRadius: 4 }} />
+                </div>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', minWidth: 36 }}>{retention}%</span>
+                <span style={{ fontSize: 11, color: 'var(--text3)', minWidth: 60 }}>{reviews} reviews</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ─── Settings View ────────────────────────────────────────────────────────────
+const SettingsView = ({ db, updateSettings, onExport, onThemeToggle, theme }) => {
+  const s = db.settings;
+
+  const Field = ({ label, desc, children }) => (
+    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 20, marginBottom: 20, paddingBottom: 20, borderBottom: '1px solid var(--border)' }}>
+      <div>
+        <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 2 }}>{label}</div>
+        {desc && <div style={{ fontSize: 12, color: 'var(--text3)' }}>{desc}</div>}
+      </div>
+      <div style={{ flexShrink: 0 }}>{children}</div>
+    </div>
+  );
+
+  const NumInput = ({ value, onChange, min = 0, max = 9999 }) => (
+    <input type="number" value={value} onChange={e => onChange(Number(e.target.value))} min={min} max={max}
+      style={{ width: 80, padding: '6px 10px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13, fontFamily: 'var(--font)', textAlign: 'center' }} />
+  );
+
+  const Toggle = ({ value, onChange }) => (
+    <div onClick={() => onChange(!value)} style={{ width: 44, height: 24, borderRadius: 12, background: value ? 'var(--accent)' : 'var(--bg4)', cursor: 'pointer', position: 'relative', transition: 'background 0.2s' }}>
+      <div style={{ position: 'absolute', top: 3, left: value ? 23 : 3, width: 18, height: 18, borderRadius: '50%', background: '#fff', transition: 'left 0.2s' }} />
+    </div>
+  );
+
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', padding: '28px 32px' }}>
+      <div style={{ maxWidth: 640, margin: '0 auto' }}>
+        <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: -0.5, marginBottom: 28 }}>Settings</h1>
+
+        <section style={{ marginBottom: 32 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16 }}>Algorithm</div>
+          <Field label="SRS Algorithm" desc="FSRS is modern and more accurate. SM-2 is the classic Anki algorithm.">
+            <div style={{ display: 'flex', gap: 6 }}>
+              {['fsrs', 'sm2'].map(a => (
+                <Btn key={a} onClick={() => updateSettings({ algorithm: a })} variant={s.algorithm === a ? 'solid' : 'outline'} size="sm">{a.toUpperCase()}</Btn>
+              ))}
+            </div>
+          </Field>
+          <Field label="New Cards Per Day" desc="Maximum new cards introduced per day globally.">
+            <NumInput value={s.newCardsPerDay} onChange={v => updateSettings({ newCardsPerDay: v })} min={0} max={500} />
+          </Field>
+          <Field label="Reviews Per Day" desc="Maximum scheduled reviews per day.">
+            <NumInput value={s.reviewsPerDay} onChange={v => updateSettings({ reviewsPerDay: v })} min={0} max={9999} />
+          </Field>
+          <Field label="Leech Threshold" desc="Number of lapses before a card is flagged as a leech.">
+            <NumInput value={s.leechThreshold} onChange={v => updateSettings({ leechThreshold: v })} min={1} max={20} />
+          </Field>
+          <Field label="Leech Action" desc="What to do when a card reaches the leech threshold.">
+            <select value={s.leechAction} onChange={e => updateSettings({ leechAction: e.target.value })} style={{ padding: '6px 10px', background: 'var(--bg3)', border: '1px solid var(--border2)', borderRadius: 'var(--radius)', color: 'var(--text)', fontSize: 13 }}>
+              <option value="flag">Flag only</option>
+              <option value="suspend">Suspend card</option>
+              <option value="ignore">Ignore</option>
+            </select>
+          </Field>
+        </section>
+
+        <section style={{ marginBottom: 32 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16 }}>Appearance</div>
+          <Field label="Theme" desc="Switch between dark and light mode.">
+            <Btn onClick={onThemeToggle} variant="outline" size="sm">
+              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={14} />
+              {theme === 'dark' ? 'Light mode' : 'Dark mode'}
+            </Btn>
+          </Field>
+          <Field label="Card Font Size" desc="Font size used during review sessions.">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input type="range" min={12} max={24} value={s.fontSize} onChange={e => updateSettings({ fontSize: Number(e.target.value) })} style={{ width: 100 }} />
+              <span style={{ fontSize: 12, color: 'var(--text2)', minWidth: 30 }}>{s.fontSize}px</span>
+            </div>
+          </Field>
+        </section>
+
+        <section style={{ marginBottom: 32 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16 }}>Keyboard Shortcuts</div>
+          <div style={{ padding: 16, background: 'var(--bg3)', borderRadius: 'var(--radius-lg)', fontSize: 13 }}>
+            {[['Show answer', 'Space / Enter'], ['Again (1)', '1'], ['Hard (2)', '2'], ['Good (3)', '3'], ['Easy (4)', '4'], ['Edit card', 'E'], ['Move card', 'M']].map(([action, key]) => (
+              <div key={action} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                <span style={{ color: 'var(--text2)' }}>{action}</span>
+                <kbd style={{ padding: '2px 8px', background: 'var(--bg4)', borderRadius: 4, fontSize: 11, fontFamily: 'var(--mono)', border: '1px solid var(--border2)' }}>{key}</kbd>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section>
+          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16 }}>Data</div>
+          <Field label="Export All Data" desc="Download all your cards and decks as JSON.">
+            <Btn onClick={onExport} variant="outline" size="sm"><Icon name="export" size={13} />Export JSON</Btn>
+          </Field>
+          <Field label="Storage" desc="Data is stored in your browser's localStorage.">
+            <span style={{ fontSize: 12, color: 'var(--text2)' }}>Local · Auto-saved</span>
+          </Field>
+        </section>
+      </div>
+    </div>
+  );
+};
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+const App = () => {
+  const [db, setDb] = useState(() => loadDB() || defaultDB());
+  const [view, setView] = useState('dashboard');
+  const [selectedDeckId, setSelectedDeckId] = useState(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [reviewDeckId, setReviewDeckId] = useState(null);
+  const [deckModal, setDeckModal] = useState(null);
+  const [cardModal, setCardModal] = useState(null);
+  const [importModal, setImportModal] = useState(false);
+  const [theme, setTheme] = useState(() => (loadDB()?.settings?.theme) || 'dark');
+
+  useEffect(() => {
+    document.documentElement.className = theme === 'light' ? 'light' : '';
+    document.documentElement.style.setProperty('--fs', `${db.settings?.fontSize || 16}px`);
+  }, [theme, db.settings?.fontSize]);
+
+  useEffect(() => { saveDB(db); }, [db]);
+
+  const updateDB = useCallback((updater) => setDb(prev => {
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    return next;
+  }), []);
+
+  const updateCard = useCallback((card) => {
+    updateDB(prev => {
+      const today = new Date().toISOString().slice(0, 10);
+      const prevReviews = prev.stats?.reviewsByDay?.[today] || 0;
+      return {
+        ...prev,
+        cards: { ...prev.cards, [card.id]: card },
+        stats: {
+          ...prev.stats,
+          reviewsByDay: { ...(prev.stats?.reviewsByDay || {}), [today]: prevReviews + 1 },
+          totalReviewed: (prev.stats?.totalReviewed || 0) + 1,
+          lastReviewDate: today,
+        }
+      };
+    });
+  }, []);
+
+  const updateSettings = useCallback((patch) => updateDB(prev => ({
+    ...prev,
+    settings: { ...prev.settings, ...patch }
+  })), []);
+
+  // Deck operations
+  const handleAddDeck = (parentId) => setDeckModal({ deck: null, parentId });
+  const handleEditDeck = (deck) => setDeckModal({ deck, parentId: deck.parentId });
+  const handleSaveDeck = ({ name, color, parentId }) => {
+    const isEdit = deckModal.deck;
+    updateDB(prev => ({
+      ...prev,
+      decks: {
+        ...prev.decks,
+        [isEdit ? deckModal.deck.id : makeId()]: isEdit
+          ? { ...prev.decks[deckModal.deck.id], name, color, parentId }
+          : { id: makeId(), name, color, parentId: parentId || 'root', archived: false, createdAt: now(), settings: {} }
+      }
+    }));
+    setDeckModal(null);
+  };
+  const handleDeleteDeck = (id) => {
+    if (!confirm('Delete this deck and all its cards?')) return;
+    updateDB(prev => {
+      const newDecks = { ...prev.decks };
+      const newCards = { ...prev.cards };
+      const allIds = getAllSubdeckIds(id, prev.decks);
+      allIds.forEach(did => { delete newDecks[did]; });
+      Object.keys(newCards).forEach(cid => { if (allIds.includes(newCards[cid].deckId)) delete newCards[cid]; });
+      return { ...prev, decks: newDecks, cards: newCards };
+    });
+  };
+
+  // Card operations
+  const handleNewCard = (deckId) => setCardModal({ card: null, deckId });
+  const handleEditCard = (card) => setCardModal({ card, deckId: card.deckId });
+  const handleSaveCard = ({ front, back, tags, type, deckId: targetDeckId }) => {
+    const isEdit = cardModal.card;
+    const id = isEdit ? cardModal.card.id : makeId();
+    updateDB(prev => ({
+      ...prev,
+      cards: {
+        ...prev.cards,
+        [id]: isEdit
+          ? { ...prev.cards[id], front, back, tags, type, deckId: targetDeckId }
+          : { id, deckId: targetDeckId, front, back, type, tags, state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() }
+      }
+    }));
+    setCardModal(null);
+  };
+  const handleDeleteCard = (id) => {
+    if (!confirm('Delete this card?')) return;
+    updateDB(prev => { const c = { ...prev.cards }; delete c[id]; return { ...prev, cards: c }; });
+  };
+
+  // Import
+  const handleImport = (cards, deckId) => {
+    updateDB(prev => {
+      const newCards = { ...prev.cards };
+      cards.forEach(c => {
+        const id = makeId();
+        newCards[id] = { id, deckId, front: c.front, back: c.back, type: 'basic', tags: [], state: 'new', interval: 0, easiness: 2.5, stability: 0, difficulty: 5, reps: 0, lapses: 0, due: now(), reviewHistory: [], archived: false, createdAt: now() };
+      });
+      return { ...prev, cards: newCards };
+    });
+    setImportModal(false);
+  };
+
+  // Export
+  const handleExport = () => {
+    const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'mnemosyne-backup.json'; a.click();
+  };
+
+  // Review
+  const startReview = (deckId) => { setReviewDeckId(deckId); setReviewing(true); };
+  const endReview = () => { setReviewing(false); setReviewDeckId(null); };
+
+  const themeToggle = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    updateSettings({ theme: next });
+  };
+
+  if (reviewing) {
+    return (
+      <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg)' }}>
+        <ReviewScreen db={db} deckId={reviewDeckId} onDone={endReview} updateCard={updateCard} settings={db.settings} />
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', height: '100vh', background: 'var(--bg)', overflow: 'hidden' }}>
+      <Sidebar
+        db={db}
+        selectedDeckId={selectedDeckId}
+        onSelect={setSelectedDeckId}
+        onAdd={handleAddDeck}
+        onEdit={handleEditDeck}
+        onDelete={handleDeleteDeck}
+        view={view}
+        setView={setView}
+        reviewDeck={startReview}
+      />
+      <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        {view === 'dashboard' && <Dashboard db={db} onReview={startReview} />}
+        {view === 'deck' && selectedDeckId && (
+          <DeckView
+            db={db}
+            deckId={selectedDeckId}
+            onReview={startReview}
+            onNewCard={handleNewCard}
+            onEditCard={handleEditCard}
+            onDeleteCard={handleDeleteCard}
+            onMoveCard={() => {}}
+            onNewDeck={handleAddDeck}
+            onEditDeck={handleEditDeck}
+            onDeleteDeck={handleDeleteDeck}
+          />
+        )}
+        {view === 'review-all' && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', flexDirection: 'column', gap: 16 }}>
+            <h2 style={{ fontSize: 20, fontWeight: 700 }}>Review all due cards</h2>
+            <p style={{ color: 'var(--text2)', fontSize: 14 }}>
+              {Object.values(db.cards).filter(c => !c.archived && (c.state !== 'new') && c.due <= todayStart() + 86400000).length} due · {Object.values(db.cards).filter(c => !c.archived && c.state === 'new').length} new
+            </p>
+            <Btn onClick={() => startReview(null)} variant="solid" size="lg"><Icon name="play" size={16} />Start Session</Btn>
+          </div>
+        )}
+        {view === 'stats' && <StatsView db={db} />}
+        {view === 'settings' && <SettingsView db={db} updateSettings={updateSettings} onExport={handleExport} onThemeToggle={themeToggle} theme={theme} />}
+      </div>
+
+      {deckModal && (
+        <DeckModal
+          deck={deckModal.deck}
+          parentId={deckModal.parentId}
+          decks={db.decks}
+          onSave={handleSaveDeck}
+          onClose={() => setDeckModal(null)}
+        />
+      )}
+      {cardModal && (
+        <CardEditorModal
+          card={cardModal.card}
+          deckId={cardModal.deckId}
+          decks={db.decks}
+          onSave={handleSaveCard}
+          onClose={() => setCardModal(null)}
+        />
+      )}
+      {importModal && (
+        <ImportModal
+          decks={db.decks}
+          onImport={handleImport}
+          onClose={() => setImportModal(false)}
+        />
+      )}
+    </div>
+  );
+};
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
